@@ -1,6 +1,6 @@
-# Long-CoT speculative decoding: measurement scripts
+# Does Speculative Acceptance Decay on Long Chains of Thought?
 
-Code for measuring EAGLE-3 speculative decoding on long chain-of-thought (up to 32K tokens) in SGLang.
+Code and data for a within-problem study of EAGLE-3 speculative decoding on long chain-of-thought (up to 32K generated tokens) in SGLang, with Qwen3-8B and Qwen3-4B on AIME 2025.
 
 ## Scripts (`scripts/`)
 
@@ -8,8 +8,8 @@ Code for measuring EAGLE-3 speculative decoding on long chain-of-thought (up to 
 |---|---|
 | `bench_quick.py` | Short sanity benchmark (10 built-in math problems). |
 | `bench_long.py` | Long-generation benchmark: streams output, per-segment speed and 16-gram repetition, saves full text. Options: `--ids`, `--force-len` (budget forcing), `--context-len`. |
-| `parse_accept_log.py` | Parses SGLang `Decode batch` log lines (concurrency 1) into per-position acceptance length and speed. With `--base <no-spec log>` it prints the per-position decomposition S = tau x eta. |
-| `analyze_long.py` | Maps log lines to individual problems; fixed-cohort curves, within-problem paired test (bootstrap CI), repetition filtering, far-copy correlation. |
+| `parse_accept_log.py` | Parses SGLang `Decode batch` log lines (concurrency 1) into per-position acceptance length and speed (round-weighted). With `--base <no-spec log>` it prints the per-position decomposition S = tau x eta. |
+| `analyze_long.py` | Maps log lines to individual problems and reports: fixed cohorts, late-vs-early window comparison, within-problem slope, half-split test, repetition filtering, and far-copy rates at 4K and 8K. `--save` writes per (problem, segment) rows, including throughput. |
 
 ## Typical run
 
@@ -26,8 +26,12 @@ python scripts/bench_long.py --tag aime30 --problems aime25.jsonl --n 30 \
 
 # 3. analysis
 python scripts/parse_accept_log.py spec.log --base nospec.log --seg 4096
-python scripts/analyze_long.py --log spec.log --tag aime30 --seg 4096
+python scripts/analyze_long.py --log spec.log --tag aime30 --seg 4096 --save rows.jsonl
 ```
+
+## Results (`results/`)
+
+Raw SGLang logs, per-problem records (`bench_long.jsonl`) and full outputs (`long_outputs.zip`) for every run reported in the paper.
 
 ## Paper (`paper/`)
 

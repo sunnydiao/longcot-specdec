@@ -27,16 +27,18 @@ ax[1].set_ylim(0.8, 1.1); ax[1].set_ylabel("Relative to 0–4K"); ax[1].set_xlab
 ax[1].legend(frameon=False, loc="lower left"); ax[1].set_title("(b) Indexed to the first bucket", loc="left")
 fig.tight_layout(); fig.savefig("figs/decomposition.pdf"); fig.savefig("figs/decomposition.png", dpi=300)
 
-# Fig 2: pooled vs fixed cohort
+# Fig 2: pooled vs fixed cohorts (problem-weighted)
 pooled = [3.50,3.55,3.56,3.43,3.44,3.34,3.19,3.30]; npool = [30,30,24,19,16,12,11,7]
-cohort = [3.38,3.45,3.45,3.38,3.43,3.34,3.19,3.30]
-fig, ax = plt.subplots(figsize=(3.3, 2.3))
-ax.plot(x, pooled, "-o", color=BLUE, ms=4, label="All problems (pooled)")
-ax.plot(x, cohort, "--s", color=ORANGE, ms=4, label="Fixed cohort (12 problems ≥24K)")
+c20 = [3.38,3.45,3.45,3.38,3.43,3.34]          # 12 problems past 20,480 tokens; complete through 20-24K
+c28 = [3.38,3.42,3.42,3.40,3.38,3.25,3.24,3.30] # 7 problems reaching the 28-32K bucket
+fig, ax = plt.subplots(figsize=(3.3, 2.4))
+ax.plot(x, pooled, "-o", color=BLUE, ms=4, label="All problems")
+ax.plot(x[:6], c20, "--s", color=ORANGE, ms=4, label="Cohort: 12 problems past 20K")
+ax.plot(x, c28, ":^", color=AQUA, ms=4, label="Cohort: 7 problems reaching 28K")
 for xi, yi, n in zip(x, pooled, npool):
     if n in (30, 12, 7): ax.annotate(f"n={n}", (xi, yi), textcoords="offset points", xytext=(0, 6), ha="center", fontsize=6.5, color="#555555")
 ax.set_ylim(2.8, 3.8); ax.set_ylabel(r"Acceptance length $\tau$"); ax.set_xlabel(xl)
-ax.legend(frameon=False, loc="lower left")
+ax.legend(frameon=False, loc="lower left", fontsize=6.5)
 fig.tight_layout(); fig.savefig("figs/composition.pdf"); fig.savefig("figs/composition.png", dpi=300)
 
 # Fig 3: repetition across configs
@@ -51,6 +53,6 @@ ax[0].set_ylabel("16-gram repetition rate"); ax[0].set_xlabel(xl); ax[0].set_yli
 ax[0].set_title("(a) Repetition", loc="left"); ax[0].legend(frameon=False, loc="upper left")
 ax[1].axhline(1, color="#999999", lw=0.8)
 ax[1].set_ylabel(r"$\tau$ relative to 0–4K"); ax[1].set_xlabel(xl); ax[1].set_ylim(0.8, 1.5)
-ax[1].set_title(r"(b) Acceptance length (pooled)", loc="left")
+ax[1].set_title(r"(b) Acceptance length (problem-weighted)", loc="left")
 fig.tight_layout(); fig.savefig("figs/repetition.pdf"); fig.savefig("figs/repetition.png", dpi=300)
 print("ok")

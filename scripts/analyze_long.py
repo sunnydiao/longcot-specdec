@@ -1,19 +1,23 @@
 """
-长思维链投机解码的离线分析：把服务日志里的接受长度对应到每一道题，再结合保存下来的全文，回答三个问题：
-  1. 同一道题内部，后段的接受长度是否比前段低？（排除"后段只剩难题"的样本构成干扰）
-  2. 去掉重复段之后，衰减是否还在？
-  3. 一段文字里"抄写远处内容"的比例越高，接受长度是否越低？（检验距离定律）
+Offline analysis of long chain-of-thought speculative decoding runs.
 
-用法：
+Maps the acceptance length in SGLang "Decode batch" log lines (concurrency 1) to individual problems, adds
+text statistics from the saved outputs, and reports:
+  [1] acceptance by position: all problems vs fixed cohorts (problems that reach 20K and 28K tokens)
+  [2] half-split paired test (second half - first half of each problem), with repetition filters
+  [3] long-problem paired test: first 8K vs 20K+ of the same problem, absolute and relative change
+  [4] within-problem slope of acceptance vs position (problem fixed effects), bootstrap CI over problems
+  [5] within-problem correlations with repetition and far-copy rates (4K and 8K thresholds)
+  [6] repetition / far-copy by position, and how many outputs hit the length cap
+
+Usage:
     python analyze_long.py --log sglang_tengyunw_aime30.log --tag aime30_tengyunw --seg 4096
-    # 多个日志（例如中途断过、分几次跑的）按时间顺序依次给出：
+    # several logs from one run (e.g. a restart), in time order:
     python analyze_long.py --log a.log b.log --tag aime30_tengyunw
 
-依赖：transformers（分词器）。并发必须为 1，日志用 tee 保存。
-
-对应方法：并发为 1 时，日志里每当 #token 突然变小，就是开始了一道新题。脚本按出现顺序切分出每个请求，
-丢掉太短的请求（热身用的 1+1=?、被服务端拒绝的请求），再按顺序和 bench_long.jsonl 里同一 tag 的记录配对，
-并用长度核对配对是否正确。
+Mapping: at concurrency 1, a drop in the logged #token marks a new request. Requests shorter than
+--min-tokens (warm-up, rejected requests) are dropped; the rest are paired in order with the records of the
+same tag in bench_long.jsonl, and the pairing is checked by length.
 """
 import argparse
 import json
@@ -27,7 +31,6 @@ ACC = re.compile(r"accept len:\s*([\d.]+)")
 TPS = re.compile(r"gen throughput \(token/s\):\s*([\d.]+)")
 
 
-# ---------- 1. 从日志切出每个请求 ----------
 def split_requests(paths, min_tokens):
     reqs, cur, last = [], [], -1
     for path in paths:
@@ -39,24 +42,21 @@ def split_requests(paths, min_tokens):
                 if not m or not a or int(m[1]) != 1:
                     continue
                 ntok = int(m[2])
-                if ntok < last:  # 位置变小 = 新的请求
+                if ntok < last:
                     reqs.append(cur)
                     cur = []
                 cur.append((ntok, float(a[1]), float(t[1]) if t else 0.0))
                 last = ntok
-        # 不同日志文件之间也视为新请求
         reqs.append(cur)
         cur, last = [], -1
     return [r for r in reqs if r and r[-1][0] >= min_tokens]
 
 
-# ---------- 2. 文本指标 ----------
-def ngram_metrics(ids, seg, n=16, far=8192):
-    """对每一段（seg 个 token）统计：
-    repeat：这一段的 n-gram 有多少比例在更早的位置出现过（重复/抄写的总比例）
-    far：其中"最近一次出现在 far 个 token 之前，且最近 far 个 token 内没有出现"的比例（远距离抄写）"""
+def ngram_metrics(ids, seg, n=16, fars=(4096, 8192)):
+    """Per segment: repeat = share of n-grams seen earlier in the output;
+    far_D = share whose most recent earlier occurrence is more than D tokens back."""
     last_pos = {}
-    out = defaultdict(lambda: [0, 0, 0])  # 段起点 -> [n-gram 数, 重复数, 远距离抄写数]
+    out = defaultdict(lambda: [0, 0] + [0] * len(fars))
     for k in range(0, max(0, len(ids) - n + 1)):
         g = tuple(ids[k:k + n])
         b = (k // seg) * seg
@@ -64,14 +64,22 @@ def ngram_metrics(ids, seg, n=16, far=8192):
         p = last_pos.get(g)
         if p is not None:
             out[b][1] += 1
-            if k - p > far:
-                out[b][2] += 1
+            for j, D in enumerate(fars):
+                if k - p > D:
+                    out[b][2 + j] += 1
         last_pos[g] = k
-    return {b: {"repeat": v[1] / v[0], "far": v[2] / v[0]} for b, v in out.items() if v[0]}
+    res = {}
+    for b, v in out.items():
+        if v[0]:
+            d = {"repeat": v[1] / v[0]}
+            for j, D in enumerate(fars):
+                d[f"far{D // 1024}k"] = v[2 + j] / v[0]
+            res[b] = d
+    return res
 
 
-# ---------- 3. 统计工具 ----------
 def mean(x):
+    x = list(x)
     return sum(x) / len(x) if x else float("nan")
 
 
@@ -92,47 +100,85 @@ def pearson(x, y):
     return sum((a - mx) * (b - my) for a, b in zip(x, y)) / (sx * sy) if sx and sy else float("nan")
 
 
+def fe_slope(groups):
+    """Within-problem OLS slope of acceptance on position: demean both inside each problem, then pool."""
+    num = den = 0.0
+    for rs in groups:
+        if len(rs) < 2:
+            continue
+        mx, my = mean(r["pos"] for r in rs), mean(r["accept"] for r in rs)
+        for r in rs:
+            num += (r["pos"] - mx) * (r["accept"] - my)
+            den += (r["pos"] - mx) ** 2
+    return num / den if den else float("nan")
+
+
+def fe_slope_ci(groups, reps=2000, seed=0):
+    groups = [g for g in groups if len(g) >= 2]
+    if len(groups) < 3:
+        return float("nan"), float("nan")
+    rnd = random.Random(seed)
+    s = sorted(fe_slope([rnd.choice(groups) for _ in groups]) for _ in range(reps))
+    s = [v for v in s if not math.isnan(v)]
+    return s[int(0.025 * len(s))], s[int(0.975 * len(s)) - 1]
+
+
+def load_encoder(path):
+    """Prefer the lightweight `tokenizers` package (no torch import, low memory); fall back to transformers."""
+    import os
+    try:
+        from tokenizers import Tokenizer
+        t = Tokenizer.from_file(os.path.join(path, "tokenizer.json"))
+        return lambda text: t.encode(text, add_special_tokens=False).ids
+    except Exception as e:
+        print(f"(tokenizers unavailable: {e}; falling back to transformers)")
+        from transformers import AutoTokenizer
+        tok = AutoTokenizer.from_pretrained(path)
+        return lambda text: tok.encode(text, add_special_tokens=False)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--log", nargs="+", required=True, help="SGLang 服务日志，多个时按时间顺序给出")
-    ap.add_argument("--tag", required=True, help="bench_long.jsonl 里对应的 tag")
+    ap.add_argument("--log", nargs="+", required=True)
+    ap.add_argument("--tag", required=True)
     ap.add_argument("--out", default="bench_long.jsonl")
     ap.add_argument("--seg", type=int, default=4096)
     ap.add_argument("--tokenizer", default="/root/autodl-tmp/models/Qwen3-8B")
-    ap.add_argument("--min-tokens", type=int, default=1000, help="短于这个长度的请求视为热身或失败请求，丢掉")
-    ap.add_argument("--repeat-cut", type=float, default=0.2, help="重复率高于这个值的段视为重复段")
-    ap.add_argument("--far", type=int, default=8192, help="远距离抄写的距离阈值（token）")
-    ap.add_argument("--save", default="", help="把每道题每一段的明细存成 jsonl，方便画图")
+    ap.add_argument("--min-tokens", type=int, default=1000)
+    ap.add_argument("--repeat-cuts", default="0.2,0.1,0.05", help="repetition thresholds for filtered results")
+    ap.add_argument("--early", type=int, default=8192, help="[3] early window: segments starting below this")
+    ap.add_argument("--late", type=int, default=20480, help="[3] late window: segments starting at or above this")
+    ap.add_argument("--save", default="", help="write per (problem, segment) rows to this jsonl")
     a = ap.parse_args()
+    cuts = [float(c) for c in a.repeat_cuts.split(",") if c]
 
     recs = [r for r in map(json.loads, open(a.out, encoding="utf-8")) if r.get("tag") == a.tag]
     reqs = split_requests(a.log, a.min_tokens)
-    print(f"日志里切出 {len(reqs)} 个请求；bench_long.jsonl 里 tag={a.tag} 有 {len(recs)} 条记录")
+    print(f"requests in log: {len(reqs)}; records with tag={a.tag}: {len(recs)}")
     if len(reqs) != len(recs):
-        print("数量对不上：请检查是否漏给了某个日志，或日志里混进了别的实验。以下只按顺序配对前面能对上的部分。")
+        print("COUNT MISMATCH: check that all logs are given and no other experiment is mixed in.")
 
-    from transformers import AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(a.tokenizer)
+    encode = load_encoder(a.tokenizer)
 
     rows, bad = [], 0
     for req, rec in zip(reqs, recs):
-        # 核对长度：日志最后的位置 ≈ 题目长度 + 生成长度，误差主要来自题目长度和日志打印间隔
         if abs(req[-1][0] - rec["tokens"]) > 3000:
             bad += 1
-            print(f"  警告：第 {rec['problem']} 题长度对不上（日志 {req[-1][0]}，记录 {rec['tokens']}），跳过")
+            print(f"  WARNING: problem {rec['problem']} length mismatch (log {req[-1][0]}, record {rec['tokens']}); skipped")
             continue
-        text = open(rec["text_file"], encoding="utf-8").read()
-        ids = tok.encode(text, add_special_tokens=False)
-        tm = ngram_metrics(ids, a.seg, far=a.far)
-        acc = defaultdict(list)
-        for ntok, al, _ in req:
+        ids = encode(open(rec["text_file"], encoding="utf-8").read())
+        tm = ngram_metrics(ids, a.seg)
+        acc, thr = defaultdict(list), defaultdict(list)
+        for ntok, al, tps in req:
             acc[(ntok // a.seg) * a.seg].append(al)
+            thr[(ntok // a.seg) * a.seg].append(tps)
         for b in sorted(acc):
-            m = tm.get(b, {"repeat": float("nan"), "far": float("nan")})
-            rows.append({"problem": rec["problem"], "seg": b, "accept": mean(acc[b]), "n": len(acc[b]),
-                         "repeat": m["repeat"], "far": m["far"], "total": rec["tokens"]})
+            m = tm.get(b, {"repeat": float("nan"), "far4k": float("nan"), "far8k": float("nan")})
+            rows.append({"problem": rec["problem"], "seg": b, "pos": (b + a.seg / 2) / 1000.0,
+                         "accept": mean(acc[b]), "n": len(acc[b]), "tps": mean(thr[b]), **m, "total": rec["tokens"],
+                         "capped": bool(rec.get("hit_max_tokens"))})
     if bad:
-        print(f"共 {bad} 道题因长度对不上被跳过")
+        print(f"{bad} problems skipped for length mismatch")
     if a.save:
         with open(a.save, "w", encoding="utf-8") as f:
             for r in rows:
@@ -141,63 +187,88 @@ def main():
     by_p = defaultdict(list)
     for r in rows:
         by_p[r["problem"]].append(r)
+    for rs in by_p.values():
+        rs.sort(key=lambda r: r["seg"])
+    segs = sorted({r["seg"] for r in rows})
 
-    # ---- 结果 1：所有题混在一起（和 parse_accept_log 的口径一致）vs 固定一组长题 ----
-    print(f"\n【1】按位置的接受长度：全部题 vs 只看写到 24K 以上的题（固定样本，排除样本构成变化）")
-    long_ps = {p for p, rs in by_p.items() if max(r["seg"] for r in rs) >= 24576 - a.seg}
-    print(f"    写到 24K 以上的题：{len(long_ps)} 道")
-    print(f"{'位置':>13} | {'全部题':>7} {'题数':>4} | {'固定长题':>7} {'题数':>4}")
-    for b in sorted({r["seg"] for r in rows}):
-        all_ = [r["accept"] for r in rows if r["seg"] == b]
-        fix = [r["accept"] for r in rows if r["seg"] == b and r["problem"] in long_ps]
-        print(f"{b:>6}-{b + a.seg:<6} | {mean(all_):>8.2f} {len(all_):>4} | {mean(fix):>9.2f} {len(fix):>4}")
+    def cohort(start):
+        return {p for p, rs in by_p.items() if rs[-1]["seg"] >= start}
 
-    # ---- 结果 2：同一道题内部，前半 vs 后半 ----
-    def paired(filter_repeat):
-        diffs = []
-        for p, rs in by_p.items():
-            rs = [r for r in rs if not (filter_repeat and r["repeat"] > a.repeat_cut)]
+    c20, c28 = cohort(20480), cohort(28672)
+
+    print("\n[1] Acceptance by position (problem-weighted). Cohort20 = problems with a segment starting at >=20480;"
+          " Cohort28 = starting at >=28672.")
+    print(f"    Cohort20: {len(c20)} problems; Cohort28: {len(c28)} problems")
+    print(f"{'position':>13} | {'all':>5} {'n':>3} | {'coh20':>5} {'n':>3} | {'coh28':>5} {'n':>3}")
+    for b in segs:
+        def col(ps):
+            v = [r["accept"] for r in rows if r["seg"] == b and (ps is None or r["problem"] in ps)]
+            return mean(v), len(v)
+        (m0, n0), (m1, n1), (m2, n2) = col(None), col(c20), col(c28)
+        print(f"{b:>6}-{b + a.seg:<6} | {m0:>5.2f} {n0:>3} | {m1:>5.2f} {n1:>3} | {m2:>5.2f} {n2:>3}")
+
+    def keep(rs, cut):
+        return [r for r in rs if cut is None or not (r["repeat"] > cut)]
+
+    print("\n[2] Half split: second half - first half of each problem (mean, bootstrap 95% CI, #problems lower)")
+    for cut in [None] + cuts:
+        d = []
+        for rs in by_p.values():
+            rs = keep(rs, cut)
             if len(rs) < 2:
                 continue
-            rs.sort(key=lambda r: r["seg"])
             h = len(rs) // 2
-            first = mean([r["accept"] for r in rs[:h]])
-            second = mean([r["accept"] for r in rs[len(rs) - h:]])
-            diffs.append(second - first)
-        return diffs
-
-    print(f"\n【2】同一道题内部：后半段 − 前半段的接受长度（负数 = 后段更低）")
-    for name, fr in (("全部段", False), (f"去掉重复率 > {a.repeat_cut} 的段", True)):
-        d = paired(fr)
+            d.append(mean(r["accept"] for r in rs[len(rs) - h:]) - mean(r["accept"] for r in rs[:h]))
         lo, hi = boot_ci(d)
-        neg = sum(1 for x in d if x < 0)
-        print(f"    {name}：{len(d)} 道题，平均差 {mean(d):+.3f}（95% 区间 {lo:+.3f} ~ {hi:+.3f}），"
-              f"{neg}/{len(d)} 道题后段更低")
+        name = "all segments" if cut is None else f"repeat <= {cut}"
+        print(f"    {name:>15}: n={len(d):>2}  {mean(d):+.3f} [{lo:+.3f}, {hi:+.3f}]  lower in {sum(x < 0 for x in d)}/{len(d)}")
 
-    # ---- 结果 3：重复和远距离抄写与接受长度的关系（题内去均值，排除题目难度差异）----
-    print(f"\n【3】题内相关：每道题先减去自己的平均值，再看各段指标和接受长度的相关系数")
-    xs_r, xs_f, xs_pos, ys = [], [], [], []
-    for p, rs in by_p.items():
+    print(f"\n[3] Long problems only: late window (>= {a.late}) - early window (< {a.early}) of the same problem")
+    for cut in [None] + cuts:
+        d, rel = [], []
+        for rs in by_p.values():
+            rs = keep(rs, cut)
+            e = [r["accept"] for r in rs if r["seg"] < a.early]
+            l = [r["accept"] for r in rs if r["seg"] >= a.late]
+            if e and l:
+                d.append(mean(l) - mean(e))
+                rel.append(mean(l) / mean(e) - 1)
+        lo, hi = boot_ci(d)
+        rlo, rhi = boot_ci(rel)
+        name = "all segments" if cut is None else f"repeat <= {cut}"
+        print(f"    {name:>15}: n={len(d):>2}  abs {mean(d):+.3f} [{lo:+.3f}, {hi:+.3f}]  "
+              f"rel {100 * mean(rel):+.1f}% [{100 * rlo:+.1f}%, {100 * rhi:+.1f}%]  lower in {sum(x < 0 for x in d)}/{len(d)}")
+
+    print("\n[4] Within-problem slope of acceptance per 10K tokens (problem fixed effects; bootstrap over problems)")
+    for label, ps in (("all problems", None), ("Cohort20", c20)):
+        for cut in [None] + cuts:
+            groups = [keep(rs, cut) for p, rs in by_p.items() if ps is None or p in ps]
+            s = fe_slope(groups)
+            lo, hi = fe_slope_ci(groups)
+            name = "all segments" if cut is None else f"repeat <= {cut}"
+            print(f"    {label:>12}, {name:>15}: {10 * s:+.3f} [{10 * lo:+.3f}, {10 * hi:+.3f}]  ({len([g for g in groups if len(g) >= 2])} problems)")
+
+    print("\n[5] Within-problem correlations (each problem demeaned)")
+    xs = defaultdict(list)
+    for rs in by_p.values():
         rs = [r for r in rs if not math.isnan(r["repeat"])]
         if len(rs) < 2:
             continue
-        ma, mr, mf = mean([r["accept"] for r in rs]), mean([r["repeat"] for r in rs]), mean([r["far"] for r in rs])
-        mp = mean([r["seg"] for r in rs])
+        mu = {k: mean(r[k] for r in rs) for k in ("accept", "pos", "repeat", "far4k", "far8k")}
         for r in rs:
-            ys.append(r["accept"] - ma)
-            xs_r.append(r["repeat"] - mr)
-            xs_f.append(r["far"] - mf)
-            xs_pos.append(r["seg"] - mp)
-    print(f"    样本：{len(ys)} 个（题, 段）")
-    print(f"    接受长度 vs 位置：           r = {pearson(xs_pos, ys):+.3f}")
-    print(f"    接受长度 vs 重复率：         r = {pearson(xs_r, ys):+.3f}   （正数 = 重复越多接受长度越高，即虚高）")
-    print(f"    接受长度 vs 远距离抄写比例：  r = {pearson(xs_f, ys):+.3f}   （距离定律预期为负数）")
+            for k in mu:
+                xs[k].append(r[k] - mu[k])
+    print(f"    samples: {len(xs['accept'])} (problem, segment)")
+    for k, note in (("pos", "position"), ("repeat", "repetition"), ("far4k", "far-copy > 4K"), ("far8k", "far-copy > 8K")):
+        print(f"    accept vs {note:>14}: r = {pearson(xs[k], xs['accept']):+.3f}")
 
-    print(f"\n【附】各位置的平均重复率和远距离抄写比例（全部题）")
-    for b in sorted({r["seg"] for r in rows}):
+    print("\n[6] Repetition and far-copy by position (problem-weighted)")
+    for b in segs:
         rs = [r for r in rows if r["seg"] == b and not math.isnan(r["repeat"])]
-        print(f"    {b:>6}-{b + a.seg:<6} 重复率 {mean([r['repeat'] for r in rs]):.3f}   "
-              f"远距离抄写 {mean([r['far'] for r in rs]):.3f}   ({len(rs)} 道题)")
+        print(f"    {b:>6}-{b + a.seg:<6} repeat {mean(r['repeat'] for r in rs):.3f}  far>4K {mean(r['far4k'] for r in rs):.3f}"
+              f"  far>8K {mean(r['far8k'] for r in rs):.3f}  max far>4K {max(r['far4k'] for r in rs):.3f}  ({len(rs)} problems)")
+    capped = [p for p, rs in by_p.items() if rs[0]["capped"]]
+    print(f"    outputs that hit the length cap: {len(capped)}/{len(by_p)}  problems: {sorted(capped)}")
 
 
 if __name__ == "__main__":
