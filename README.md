@@ -1,3 +1,4 @@
+Preprint: https://doi.org/10.5281/zenodo.25199382
 # Does Speculative Acceptance Decay on Long Chains of Thought?
 
 Code and data for a within-problem study of EAGLE-3 speculative decoding on long chain-of-thought (up to 32K generated tokens) in SGLang, with Qwen3-8B and Qwen3-4B on AIME 2025.
